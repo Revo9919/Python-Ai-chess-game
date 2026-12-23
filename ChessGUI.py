@@ -1,918 +1,374 @@
-import pygame
-import sys
 import os
-from pygame import mixer
+from concurrent.futures import ThreadPoolExecutor
+
+import pygame
 from Chessnut import Game
+
 from ChessBoard import ChessBoard
-from ChessGame import select_ai_move, current_player
+from ChessGame import DIFFICULTIES, PIECE_VALUES, select_ai_move
 
-# Initialize pygame
-pygame.init()
-mixer.init()
+HERE = os.path.dirname(os.path.abspath(__file__))
+SAVE_FILE = os.path.join(HERE, "saved_game.txt")
 
-# Constants
-SCREEN_WIDTH = 900
-SCREEN_HEIGHT = 650
-BOARD_SIZE = 512
-SQUARE_SIZE = BOARD_SIZE // 8
-PIECE_SIZE = SQUARE_SIZE - 10
+SQUARE = 72
+MARGIN = 24
+BOARD = SQUARE * 8
+PANEL_X = MARGIN * 2 + BOARD
+WIDTH, HEIGHT = PANEL_X + 300, BOARD + MARGIN * 2
+CONTENT_X, CONTENT_RIGHT = PANEL_X + 24, WIDTH - 24
+START_SECONDS = 600
+AI_DELAY = 0.5  # seconds, so an instant reply is still visible
 
-# Colors
-WHITE = (255, 255, 255)
-BLACK = (0, 0, 0)
-LIGHT_SQUARE = (240, 217, 181)
-DARK_SQUARE = (181, 136, 99)
-HIGHLIGHT_COLOR = (124, 252, 0, 128)  # Semi-transparent green
-MOVE_HIGHLIGHT = (255, 255, 0, 150)   # Semi-transparent yellow
-LAST_MOVE_HIGHLIGHT = (135, 206, 250, 150)  # Semi-transparent light blue
-TEXT_COLOR = (50, 50, 50)
-PANEL_BG = (221, 221, 221)
-BUTTON_COLOR = (120, 120, 120)
-BUTTON_HOVER = (150, 150, 150)
+PAPER = (247, 244, 238)
+RAISED = (239, 233, 223)
+HAIRLINE = (229, 225, 217)
+INK = (31, 27, 22)
+INK_SECONDARY = (94, 85, 74)
+FELT = (47, 93, 70)
+TABLE = (58, 46, 37)
+LIGHT_SQUARE = (236, 219, 188)
+DARK_SQUARE = (176, 132, 94)
+IVORY = (252, 248, 238)
 
-# Initialize screen
-screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
-pygame.display.set_caption("Chess Game")
+GLYPHS = {'k': '♚', 'q': '♛', 'r': '♜', 'b': '♝', 'n': '♞', 'p': '♟'}
+START_COUNT = {'p': 8, 'n': 2, 'b': 2, 'r': 2, 'q': 1, 'k': 1}
 
-# Setup font
-pygame.font.init()
-font = pygame.font.SysFont('Arial', 16)
-large_font = pygame.font.SysFont('Arial', 24)
 
-# Load sounds
-try:
-    move_sound = mixer.Sound(os.path.join("sounds", "move.wav"))
-    capture_sound = mixer.Sound(os.path.join("sounds", "capture.wav"))
-    check_sound = mixer.Sound(os.path.join("sounds", "check.wav"))
-    game_over_sound = mixer.Sound(os.path.join("sounds", "game_over.wav"))
-except:
-    print("Sound files not found. Creating sounds directory...")
-    os.makedirs("sounds", exist_ok=True)
-    # We'll continue without sounds
+def square_name(row, col):
+    return chr(97 + col) + str(8 - row)
 
-# Dictionary to store piece images
-piece_images = {}
 
-def create_piece_image(piece_code, size=PIECE_SIZE):
-    """Create a simple image for a chess piece with its symbol"""
-    piece_symbols = {
-        'K': '♔', 'Q': '♕', 'R': '♖', 'B': '♗', 'N': '♘', 'P': '♙',
-        'k': '♚', 'q': '♛', 'r': '♜', 'b': '♝', 'n': '♞', 'p': '♟'
-    }
-    piece_letters = {
-        'K': 'K', 'Q': 'Q', 'R': 'R', 'B': 'B', 'N': 'N', 'P': 'P',
-        'k': 'k', 'q': 'q', 'r': 'r', 'b': 'b', 'n': 'n', 'p': 'p'
-    }
+def square_position(name):
+    return 8 - int(name[1]), ord(name[0]) - 97
 
-    is_white_piece = piece_code.isupper()
-    piece_color = WHITE if is_white_piece else BLACK
-    bg_color = (210, 180, 140)  # Tan background
 
-    surf = pygame.Surface((size, size), pygame.SRCALPHA)
-    surf.fill((0, 0, 0, 0))  # Transparent background
+def draw_piece(piece, size):
+    """Draw a piece from a system font, or as a letter when the font has no chess symbols."""
+    font = pygame.font.SysFont("segoeuisymbol,dejavusans,applesymbols,freeserif", int(size * 0.74))
+    symbol = GLYPHS[piece.lower()]
+    if not font.metrics(symbol) or font.metrics(symbol)[0] is None:
+        font, symbol = pygame.font.Font(None, size), piece.upper()
+    fill, edge = (IVORY, INK) if piece.isupper() else (INK, IVORY)
+    surface = pygame.Surface((size, size), pygame.SRCALPHA)
+    outline, body = font.render(symbol, True, edge), font.render(symbol, True, fill)
+    ink = body.get_bounding_rect()
+    x, y = (size - ink.width) // 2 - ink.x, (size - ink.height) // 2 - ink.y
+    width = max(1, size // 40)
+    for dx in (-width, 0, width):
+        for dy in (-width, 0, width):
+            surface.blit(outline, (x + dx, y + dy))
+    surface.blit(body, (x, y))
+    return surface
 
-    circle_radius = size // 2 - 2
-    pygame.draw.circle(surf, bg_color, (size // 2, size // 2), circle_radius)
-    pygame.draw.circle(surf, BLACK if is_white_piece else WHITE, (size // 2, size // 2), circle_radius, 1)
-
-    symbol_rendered_successfully = False
-    symbol = piece_symbols.get(piece_code, '?')
-    font_size_symbol = int(size * 0.7)
-    # Added 'DejaVu Sans', 'FreeSerif' which have good Unicode coverage
-    font_candidates = ['Arial Unicode MS', 'Segoe UI Symbol', 'DejaVu Sans', 'FreeSerif', 'Arial', 'Times New Roman']
-    
-    print(f"Attempting to render Unicode symbol for {piece_code} ('{symbol}')")
-    for font_name in font_candidates:
-        try:
-            font = pygame.font.SysFont(font_name, font_size_symbol, bold=True)
-            text_surface = font.render(symbol, True, piece_color)
-            # Heuristic: width should be somewhat substantial, not tiny (like a missing char box)
-            # and not wider than the available space.
-            if size * 0.1 < text_surface.get_width() < size * 0.95:
-                text_rect = text_surface.get_rect(center=(size // 2, size // 2))
-                surf.blit(text_surface, text_rect)
-                symbol_rendered_successfully = True
-                print(f"  Successfully rendered Unicode symbol '{symbol}' for {piece_code} using font {font_name}")
-                break 
-        except Exception as e:
-            print(f"  Font {font_name} failed for Unicode symbol '{symbol}' for {piece_code}: {e}")
-            continue
-
-    if symbol_rendered_successfully:
-        return surf
-
-    print(f"Falling back to letter for {piece_code}")
-    letter = piece_letters.get(piece_code, '?')
-    try:
-        letter_font_size = int(size * 0.75) 
-        letter_font = pygame.font.SysFont('Arial', letter_font_size, bold=True) # Arial is very common
-        text_surface = letter_font.render(letter, True, piece_color)
-        text_rect = text_surface.get_rect(center=(size // 2, size // 2))
-        surf.blit(text_surface, text_rect)
-        print(f"  Successfully rendered letter '{letter}' for {piece_code}")
-        return surf
-    except Exception as e:
-        print(f"  Error rendering letter '{letter}' for {piece_code}: {e}")
-
-    print(f"Falling back to piece_code character for {piece_code}")
-    try:
-        code_font_size = int(size * 0.6)
-        code_font = pygame.font.SysFont('Arial', code_font_size, bold=True)
-        text_surface = code_font.render(piece_code, True, piece_color)
-        text_rect = text_surface.get_rect(center=(size // 2, size // 2))
-        surf.blit(text_surface, text_rect)
-        print(f"  Successfully rendered piece_code char '{piece_code}'")
-    except Exception as e:
-        print(f"  Error rendering piece_code char '{piece_code}': {e}")
-
-    return surf
-
-def load_piece_images():
-    """Load chess piece images from 'pieces' directory or create them if missing"""
-    pieces = ['P', 'N', 'B', 'R', 'Q', 'K', 'p', 'n', 'b', 'r', 'q', 'k']
-    
-    if not os.path.exists("pieces"):
-        print("Creating pieces directory...")
-        os.makedirs("pieces", exist_ok=True)
-    
-    missing_pieces = False
-    
-    for piece in pieces:
-        img_path = os.path.join("pieces", f"{piece}.png")
-        try:
-            if os.path.exists(img_path):
-                # Load existing image
-                img = pygame.image.load(img_path)
-                piece_images[piece] = pygame.transform.scale(img, (PIECE_SIZE, PIECE_SIZE))
-            else:
-                # Create image if it doesn't exist
-                print(f"Creating image for piece: {piece}")
-                img = create_piece_image(piece)
-                piece_images[piece] = img
-                # Save for future use
-                pygame.image.save(img, img_path)
-                missing_pieces = True
-        except Exception as e:
-            print(f"Error with piece {piece}: {e}")
-            # Create a fallback image
-            piece_images[piece] = create_piece_image(piece)
-    
-    if missing_pieces:
-        print("Some piece images were automatically created. For better visuals, you may want to replace them with proper chess piece images.")
-    
-    return True
 
 class Button:
-    def __init__(self, x, y, width, height, text, action=None):
-        self.rect = pygame.Rect(x, y, width, height)
+    def __init__(self, rect, text, action, primary=False):
+        self.rect = pygame.Rect(rect)
         self.text = text
         self.action = action
-        self.hovered = False
-        
-    def draw(self, surface):
-        color = BUTTON_HOVER if self.hovered else BUTTON_COLOR
-        pygame.draw.rect(surface, color, self.rect)
-        pygame.draw.rect(surface, BLACK, self.rect, 2)  # Border
-        
-        text_surf = font.render(self.text, True, WHITE)
-        text_rect = text_surf.get_rect(center=self.rect.center)
-        surface.blit(text_surf, text_rect)
-        
-    def check_hover(self, pos):
-        self.hovered = self.rect.collidepoint(pos)
-        
-    def is_clicked(self, pos, event):
-        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-            if self.rect.collidepoint(pos):
-                if self.action:
-                    self.action()
-                return True
-        return False
+        self.primary = primary
+
+    def draw(self, surface, font, mouse):
+        hovered = self.rect.collidepoint(mouse)
+        if self.primary:
+            fill, ink = ((37, 75, 56) if hovered else FELT), IVORY
+        else:
+            fill, ink = (HAIRLINE if hovered else RAISED), INK
+        pygame.draw.rect(surface, fill, self.rect, border_radius=8)
+        text = font.render(self.text, True, ink)
+        surface.blit(text, text.get_rect(center=self.rect.center))
+
 
 class ChessGUI:
     def __init__(self):
-        self.board_offset_x = 20
-        self.board_offset_y = 20
-        self.board = ChessBoard(8, 8)
-        self.game = Game()
-        self.board.updateBoard(str(self.game))
-        
-        self.selected_piece = None
-        self.selected_square = None
-        self.valid_moves = []
-        self.last_move = None
-        self.game_status = self.game.status
-        self.difficulty = "2"  # Default medium difficulty
-        self.move_history = []
-        self.captured_pieces_white = []
-        self.captured_pieces_black = []
-        self.scores = {"White": 0, "Black": 0}
-        self.board_flipped = False
-        self.game_over = False
-        self.player_timers = {"White": 600, "Black": 600}  # 10 minutes per player
-        self.timer_active = False
-        self.current_time = 0
-        self.timer_running = False
+        pygame.init()
+        self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
+        pygame.display.set_caption("Chess")
+        interface = "segoeui,helveticaneue,dejavusans,arial"
+        self.small = pygame.font.SysFont(interface, 14)
+        self.body = pygame.font.SysFont(interface, 16)
+        self.title = pygame.font.SysFont(interface, 26)
+        letters = 'pnbrqkPNBRQK'
+        self.images = {p: draw_piece(p, SQUARE) for p in letters}
+        self.small_images = {p: draw_piece(p, 22) for p in letters}
+        self.sounds = self.load_sounds()
+
+        self.board = ChessBoard()
+        self.difficulty = "2"
         self.human_vs_human = False
-        self.notation_input = ""
-        self.notation_active = False
-        
-        # Create buttons
-        self.new_game_btn = Button(650, 50, 120, 30, "New Game", self.new_game)
-        self.difficulty_btn = Button(650, 90, 120, 30, f"Difficulty: {self.difficulty}", self.change_difficulty)
-        self.flip_board_btn = Button(650, 130, 120, 30, "Flip Board", self.flip_board)
-        self.save_game_btn = Button(650, 170, 120, 30, "Save Game", self.save_game)
-        self.load_game_btn = Button(650, 210, 120, 30, "Load Game", self.load_game)
-        self.toggle_mode_btn = Button(650, 250, 120, 30, "vs Computer", self.toggle_game_mode)
-        
-        self.buttons = [self.new_game_btn, self.difficulty_btn, self.flip_board_btn, 
-                       self.save_game_btn, self.load_game_btn, self.toggle_mode_btn]
-    
-    def new_game(self):
-        """Start a new chess game"""
-        self.game = Game()
-        self.board.updateBoard(str(self.game))
-        self.move_history = []
-        self.selected_piece = None
-        self.selected_square = None
-        self.valid_moves = []
-        self.last_move = None
-        self.game_status = self.game.status
-        self.game_over = False
-        self.captured_pieces_white = []
-        self.captured_pieces_black = []
-        self.player_timers = {"White": 600, "Black": 600}
-        self.timer_running = False
-    
-    def change_difficulty(self):
-        """Cycle through difficulty levels"""
-        difficulties = {"1": "Easy", "2": "Medium", "3": "Hard"}
-        next_diff = {"1": "2", "2": "3", "3": "1"}
-        self.difficulty = next_diff[self.difficulty]
-        self.difficulty_btn.text = f"Difficulty: {difficulties[self.difficulty]}"
-    
-    def flip_board(self):
-        """Toggle board orientation"""
-        self.board_flipped = not self.board_flipped
-    
-    def save_game(self):
-        """Save the current game state"""
-        try:
-            with open("saved_game.txt", "w") as f:
-                f.write(f"{self.game.get_fen()}\n")
-                f.write(f"{self.difficulty}\n")
-                f.write(f"{','.join(self.move_history)}\n")
-                f.write(f"{self.player_timers['White']},{self.player_timers['Black']}\n")
-                f.write(f"{int(self.human_vs_human)}\n")
-            print("Game saved successfully")
-        except Exception as e:
-            print(f"Error saving game: {e}")
-    
-    def load_game(self):
-        """Load a saved game state"""
-        try:
-            if not os.path.exists("saved_game.txt"):
-                print("No saved game found")
-                return
-                
-            with open("saved_game.txt", "r") as f:
-                lines = f.readlines()
-                if len(lines) >= 5:
-                    fen = lines[0].strip()
-                    self.difficulty = lines[1].strip()
-                    self.difficulty_btn.text = f"Difficulty: {['Easy', 'Medium', 'Hard'][int(self.difficulty)-1]}"
-                    
-                    self.move_history = lines[2].strip().split(',') if lines[2].strip() else []
-                    
-                    times = lines[3].strip().split(',')
-                    if len(times) == 2:
-                        self.player_timers["White"] = float(times[0])
-                        self.player_timers["Black"] = float(times[1])
-                    
-                    self.human_vs_human = bool(int(lines[4].strip()))
-                    self.toggle_mode_btn.text = "vs Human" if self.human_vs_human else "vs Computer"
-                    
-                    self.game.set_fen(fen)
-                    self.board.updateBoard(str(self.game))
-                    self.game_status = self.game.status
-                    self.update_captured_pieces()
-                    self.selected_piece = None
-                    self.selected_square = None
-                    self.valid_moves = []
-                    self.game_over = self.game_status in [2, 3]
-                    
-                    print("Game loaded successfully")
-                else:
-                    print("Invalid save file format")
-        except Exception as e:
-            print(f"Error loading game: {e}")
-    
-    def toggle_game_mode(self):
-        """Toggle between human vs computer and human vs human modes"""
-        self.human_vs_human = not self.human_vs_human
-        self.toggle_mode_btn.text = "vs Human" if self.human_vs_human else "vs Computer"
+        self.flipped = False
+        self.message = ""
+        self.pool = ThreadPoolExecutor(max_workers=1)
+
+        half, gap, top = 122, 8, HEIGHT - MARGIN - 3 * 36 - 2 * 8
+        right = CONTENT_X + half + gap
+        self.mode_button = Button((CONTENT_X, top + 44, half, 36), "", self.toggle_mode)
+        self.difficulty_button = Button((right, top + 44, half, 36), "", self.change_difficulty)
+        self.buttons = [
+            Button((CONTENT_X, top, half, 36), "New game", self.new_game, primary=True),
+            Button((right, top, half, 36), "Flip board", self.flip_board),
+            self.mode_button,
+            self.difficulty_button,
+            Button((CONTENT_X, top + 88, half, 36), "Save", self.save_game),
+            Button((right, top + 88, half, 36), "Load", self.load_game),
+        ]
         self.new_game()
-    
-    def update_captured_pieces(self):
-        """Update the lists of captured pieces based on what's missing from the board"""
-        # This is a simplified implementation - you might want to track captures as they happen
-        current_pieces = self.parse_board_state()
-        all_pieces = {
-            'P': 8, 'N': 2, 'B': 2, 'R': 2, 'Q': 1, 'K': 1,
-            'p': 8, 'n': 2, 'b': 2, 'r': 2, 'q': 1, 'k': 1
-        }
-        
-        self.captured_pieces_white = []
-        self.captured_pieces_black = []
-        
-        # Count current pieces
-        current_count = {}
-        for piece in all_pieces:
-            current_count[piece] = current_pieces.count(piece)
-        
-        # Determine captured pieces
-        for piece, count in all_pieces.items():
-            diff = count - current_count[piece]
-            if diff > 0:
-                if piece.isupper():  # White piece was captured
-                    self.captured_pieces_black.extend([piece] * diff)
-                else:  # Black piece was captured
-                    self.captured_pieces_white.extend([piece] * diff)
-                    
-        # Calculate scores based on piece values
-        piece_values = {'P': 1, 'N': 3, 'B': 3, 'R': 5, 'Q': 9, 'K': 0,
-                        'p': 1, 'n': 3, 'b': 3, 'r': 5, 'q': 9, 'k': 0}
-        
-        self.scores["White"] = sum(piece_values[p] for p in self.captured_pieces_white)
-        self.scores["Black"] = sum(piece_values[p] for p in self.captured_pieces_black)
-    
-    def parse_board_state(self):
-        """Extract all pieces from the current board state"""
-        pieces = []
-        for row in range(8):
-            for col in range(8):
-                piece = self.board.data[row][col]
-                if piece != ' ':
-                    pieces.append(piece)
-        return pieces
-    
-    def square_to_notation(self, row, col):
-        """Convert board coordinates to algebraic notation (e.g., 0,0 -> a8)"""
-        return chr(col + 97) + str(8 - row)
-    
-    def notation_to_square(self, notation):
-        """Convert algebraic notation to board coordinates (e.g., a8 -> 0,0)"""
-        if len(notation) != 2:
-            return None
-        col = ord(notation[0]) - 97
-        row = 8 - int(notation[1])
-        if 0 <= row < 8 and 0 <= col < 8:
-            return row, col
-        return None
-    
-    def get_square_from_pos(self, pos):
-        """Convert screen position to board coordinates"""
-        x, y = pos
-        if (x < self.board_offset_x or x >= self.board_offset_x + BOARD_SIZE or 
-            y < self.board_offset_y or y >= self.board_offset_y + BOARD_SIZE):
-            return None
-        
-        col = (x - self.board_offset_x) // SQUARE_SIZE
-        row = (y - self.board_offset_y) // SQUARE_SIZE
-        
-        if self.board_flipped:
-            col = 7 - col
-            row = 7 - row
-            
-        return row, col
-    
-    def get_valid_moves_for_piece(self, row, col):
-        """Get all valid moves for the piece at specified position"""
-        square_notation = self.square_to_notation(row, col)
-        valid_moves = []
-        
-        # Get all possible moves
-        all_moves = self.game.get_moves()
-        
-        # Filter moves starting from our square
-        for move in all_moves:
-            if move.startswith(square_notation):
-                valid_moves.append(move)
-                
-        return valid_moves
-    
-    def handle_click(self, pos):
-        """Handle mouse clicks on the board"""
-        if self.game_over:
-            return
-            
-        square = self.get_square_from_pos(pos)
-        if not square:
-            return
-            
-        row, col = square
-        
-        # Get the current player
-        current = 'w' if self.game.state[0] == 'w' else 'b'
-        piece = self.board.data[row][col]
-        
-        # Enforce player turns in human vs human mode
-        if self.human_vs_human:
-            # White's turn and clicked on black piece or vice versa
-            if (current == 'w' and piece.islower()) or (current == 'b' and piece.isupper()):
-                return
-                
-        # Computer's turn in AI mode
-        if not self.human_vs_human and current == 'b':
-            return
-            
-        # If a piece is already selected
-        if self.selected_piece:
-            selected_row, selected_col = self.selected_piece
-            from_notation = self.square_to_notation(selected_row, selected_col)
-            to_notation = self.square_to_notation(row, col)
-            move = from_notation + to_notation
-            
-            # Check if the move is in the valid moves list
-            if move in self.valid_moves:
-                self.make_move(move)
-            else:
-                # If clicked on another valid piece of the same color, select it instead
-                if ((current == 'w' and piece.isupper()) or 
-                    (current == 'b' and piece.islower())):
-                    self.selected_piece = (row, col)
-                    self.valid_moves = self.get_valid_moves_for_piece(row, col)
-                else:
-                    # Otherwise, deselect
-                    self.selected_piece = None
-                    self.valid_moves = []
-        else:
-            # Select a piece if it belongs to the current player
-            if piece != ' ' and ((current == 'w' and piece.isupper()) or 
-                                (current == 'b' and piece.islower())):
-                self.selected_piece = (row, col)
-                self.valid_moves = self.get_valid_moves_for_piece(row, col)
-    
+
+    @staticmethod
+    def load_sounds():
+        if not pygame.mixer.get_init():  # no audio device
+            return {}
+        folder = os.path.join(HERE, "sounds")
+        return {name: pygame.mixer.Sound(os.path.join(folder, name + ".wav"))
+                for name in ("move", "capture", "check", "game_over")}
+
+    def play(self, name):
+        if name in self.sounds:
+            self.sounds[name].play()
+
+    # Game state
+
+    def start(self, fen=Game.default_fen, moves=(), clocks=(START_SECONDS, START_SECONDS)):
+        self.game = Game(fen)
+        self.moves = list(moves)
+        self.clocks = {"w": clocks[0], "b": clocks[1]}
+        self.selected = None
+        self.targets = []
+        self.pending = None  # the computer's move while it is being worked out
+        self.after_change()
+
+    def after_change(self):
+        self.board.update(self.game.get_fen())
+        self.status = self.game.status
+        self.timed_out = min(self.clocks.values()) <= 0
+        self.game_over = self.timed_out or self.status in (Game.CHECKMATE, Game.STALEMATE)
+        self.update_captures()
+        if not self.game_over and not self.human_vs_human and self.game.state.player == 'b':
+            self.pending = self.pool.submit(select_ai_move, self.game.get_fen(), self.difficulty)
+            self.waited = 0
+
+    def new_game(self):
+        self.message = ""
+        self.start()
+
+    def flip_board(self):
+        self.flipped = not self.flipped
+
+    def change_difficulty(self):
+        self.difficulty = {"1": "2", "2": "3", "3": "1"}[self.difficulty]
+
+    def toggle_mode(self):
+        self.human_vs_human = not self.human_vs_human
+        self.new_game()
+
+    def update_captures(self):
+        on_board = self.board.pieces()
+        self.captured = {"w": [], "b": []}  # what each side has taken
+        for piece in 'qrbnp':
+            count = START_COUNT[piece]
+            self.captured["w"] += [piece] * (count - on_board.count(piece))
+            self.captured["b"] += [piece.upper()] * (count - on_board.count(piece.upper()))
+        self.scores = {side: sum(PIECE_VALUES[p.lower()] for p in taken) for side, taken in self.captured.items()}
+
     def make_move(self, move):
-        """Apply a move to the game state"""
-        # Check if move is valid
-        if move in self.game.get_moves():
-            # Check if a piece is being captured
-            is_capture = False
-            to_square = move[2:4]
-            to_coords = self.notation_to_square(to_square)
-            if to_coords:
-                row, col = to_coords
-                if self.board.data[row][col] != ' ':
-                    is_capture = True
-            
-            # Apply the move
-            self.game.apply_move(move)
-            self.board.updateBoard(str(self.game))
-            self.last_move = move
-            self.move_history.append(move)
-            
-            # Update game status and captured pieces
-            self.game_status = self.game.status
-            self.update_captured_pieces()
-            
-            # Play appropriate sound
-            try:
-                if is_capture:
-                    capture_sound.play()
-                else:
-                    move_sound.play()
-            except:
-                pass
-            
-            # Check for game over
-            if self.game_status == 2:  # Checkmate
-                self.game_over = True
-                try:
-                    game_over_sound.play()
-                except:
-                    pass
-            elif self.game_status == 3:  # Stalemate
-                self.game_over = True
-                try:
-                    game_over_sound.play()
-                except:
-                    pass
-            elif self.game_status == 1:  # Check
-                try:
-                    check_sound.play()
-                except:
-                    pass
-            
-            # Reset selection
-            self.selected_piece = None
-            self.valid_moves = []
-            
-            # If playing against AI and it's AI's turn
-            if not self.human_vs_human and not self.game_over and self.game.state[0] == 'b':
-                self.make_ai_move()
-    
-    def make_ai_move(self):
-        """Have the AI make a move"""
-        ai_move = select_ai_move(self.difficulty)
-        if ai_move:
-            # Slight delay to make it seem like the AI is thinking
-            pygame.time.delay(500)
-            print(f"AI is making move: {ai_move}")
-            self.make_move(ai_move)
+        row, col = square_position(move[2:4])
+        capture = self.board.data[row][col] != ' '
+        self.game.apply_move(move)
+        self.moves.append(move)
+        self.message = ""
+        self.selected, self.targets = None, []
+        self.after_change()
+        self.play("game_over" if self.game_over else "check" if self.status == Game.CHECK
+                  else "capture" if capture else "move")
+
+    def save_game(self):
+        lines = [self.game.get_fen(), self.difficulty, ','.join(self.moves),
+                 f"{self.clocks['w']},{self.clocks['b']}", str(int(self.human_vs_human))]
+        try:
+            with open(SAVE_FILE, "w", encoding="utf-8") as f:
+                f.write('\n'.join(lines) + '\n')
+            self.message = "Game saved"
+        except OSError as error:
+            self.message = f"Could not save: {error.strerror}"
+
+    def load_game(self):
+        try:
+            with open(SAVE_FILE, encoding="utf-8") as f:
+                fen, difficulty, moves, clocks, mode = f.read().splitlines()[:5]
+            white, black = map(float, clocks.split(','))
+            Game(fen).status  # raises on a damaged position
+            DIFFICULTIES[difficulty]
+            mode = bool(int(mode))
+        except FileNotFoundError:
+            self.message = "No saved game yet"
+            return
+        except Exception:  # Chessnut raises many different errors for a bad position
+            self.message = "The saved game is damaged"
+            return
+        self.difficulty, self.human_vs_human = difficulty, mode
+        self.start(fen, [m for m in moves.split(',') if m], (white, black))
+        self.message = "Game loaded"
+
+    def update(self, dt):
+        if self.moves and not self.game_over:
+            side = self.game.state.player
+            self.clocks[side] = max(0, self.clocks[side] - dt)
+            if not self.clocks[side]:
+                self.timed_out = self.game_over = True
+                self.pending = None
+                self.play("game_over")
+        if self.pending:
+            self.waited += dt
+            if self.waited >= AI_DELAY and self.pending.done():
+                move, self.pending = self.pending.result(), None
+                self.make_move(move)
+
+    # Input
+
+    def click(self, pos):
+        for button in self.buttons:
+            if button.rect.collidepoint(pos):
+                button.action()
+                return
+        x, y = pos[0] - MARGIN, pos[1] - MARGIN
+        if self.game_over or self.pending or not (0 <= x < BOARD and 0 <= y < BOARD):
+            return
+        row, col = y // SQUARE, x // SQUARE
+        if self.flipped:
+            row, col = 7 - row, 7 - col
+
+        name = square_name(row, col)
+        matching = [m for m in self.targets if m[2:4] == name]
+        if matching:
+            # shortcut: a pawn always becomes a queen; add a picker if players want other pieces
+            self.make_move(next((m for m in matching if m.endswith('q')), matching[0]))
+            return
+        piece = self.board.data[row][col]
+        if piece != ' ' and piece.isupper() == (self.game.state.player == 'w'):
+            self.selected = (row, col)
+            self.targets = self.game.get_moves(idx_list=[row * 8 + col])
         else:
-            print("AI couldn't find a valid move")
-    
+            self.selected, self.targets = None, []
+
+    # Drawing
+
+    def square_rect(self, row, col):
+        if self.flipped:
+            row, col = 7 - row, 7 - col
+        return pygame.Rect(MARGIN + col * SQUARE, MARGIN + row * SQUARE, SQUARE, SQUARE)
+
+    def tint(self, rect, color, alpha):
+        layer = pygame.Surface(rect.size, pygame.SRCALPHA)
+        layer.fill((*color, alpha))
+        self.screen.blit(layer, rect)
+
+    def text(self, font, value, color, x, y, right=False):
+        surface = font.render(value, True, color)
+        self.screen.blit(surface, surface.get_rect(**{"topright" if right else "topleft": (x, y)}))
+
     def draw_board(self):
-        """Draw the chess board"""
+        pygame.draw.rect(self.screen, TABLE, (0, 0, PANEL_X, HEIGHT))
+        last = [square_position(self.moves[-1][i:i + 2]) for i in (0, 2)] if self.moves else []
         for row in range(8):
             for col in range(8):
-                # Determine color
-                color = LIGHT_SQUARE if (row + col) % 2 == 0 else DARK_SQUARE
-                
-                # Apply flipping if needed
-                draw_row, draw_col = row, col
-                if self.board_flipped:
-                    draw_row, draw_col = 7 - row, 7 - col
-                
-                # Draw square
-                x = self.board_offset_x + draw_col * SQUARE_SIZE
-                y = self.board_offset_y + draw_row * SQUARE_SIZE
-                pygame.draw.rect(screen, color, (x, y, SQUARE_SIZE, SQUARE_SIZE))
-                  # Draw coordinate labels
-                if draw_col == 0:  # Left edge - row numbers
-                    label = str(8 - draw_row)
-                    text = font.render(label, True, BLACK if color == LIGHT_SQUARE else WHITE)
-                    screen.blit(text, (x + 2, y + 2))
-                if draw_row == 7:  # Bottom edge - column letters
-                    label = chr(97 + draw_col)
-                    text = font.render(label, True, BLACK if color == LIGHT_SQUARE else WHITE)
-                    screen.blit(text, (x + SQUARE_SIZE - 12, y + SQUARE_SIZE - 18))
-                    
-    def draw_pieces(self):
-        """Draw the chess pieces"""
-        for row in range(8):
-            for col in range(8):
+                rect = self.square_rect(row, col)
+                light = (row + col) % 2 == 0
+                pygame.draw.rect(self.screen, LIGHT_SQUARE if light else DARK_SQUARE, rect)
+                if (row, col) in last:
+                    self.tint(rect, (214, 170, 60), 110)
+                if (row, col) == self.selected:
+                    self.tint(rect, FELT, 150)
                 piece = self.board.data[row][col]
                 if piece != ' ':
-                    draw_row, draw_col = row, col
-                    if self.board_flipped:
-                        draw_row, draw_col = 7 - row, 7 - col
-                        
-                    x = self.board_offset_x + draw_col * SQUARE_SIZE + (SQUARE_SIZE - PIECE_SIZE) // 2
-                    y = self.board_offset_y + draw_row * SQUARE_SIZE + (SQUARE_SIZE - PIECE_SIZE) // 2
-                      # If the piece is not in our image cache, create it on the fly
-                    if piece not in piece_images:
-                        piece_images[piece] = create_piece_image(piece)
-                    
-                    # Draw the piece
-                    screen.blit(piece_images[piece], (x, y))
-    
-    def get_unicode_piece(self, piece):
-        """Convert piece character to Unicode chess symbol"""
-        symbols = {
-            'K': '♔', 'Q': '♕', 'R': '♖', 'B': '♗', 'N': '♘', 'P': '♙',
-            'k': '♚', 'q': '♛', 'r': '♜', 'b': '♝', 'n': '♞', 'p': '♟'
-        }
-        return symbols.get(piece, '?')
-    
-    def draw_highlights(self):
-        """Draw highlights for selected piece, valid moves and last move"""
-        # Highlight the selected square
-        if self.selected_piece:
-            row, col = self.selected_piece
-            draw_row, draw_col = row, col
-            if self.board_flipped:
-                draw_row, draw_col = 7 - row, 7 - col
-                
-            x = self.board_offset_x + draw_col * SQUARE_SIZE
-            y = self.board_offset_y + draw_row * SQUARE_SIZE
-            
-            highlight = pygame.Surface((SQUARE_SIZE, SQUARE_SIZE), pygame.SRCALPHA)
-            highlight.fill(HIGHLIGHT_COLOR)
-            screen.blit(highlight, (x, y))
-        
-        # Highlight valid moves
-        for move in self.valid_moves:
-            to_square = move[2:4]
-            to_coords = self.notation_to_square(to_square)
-            if to_coords:
-                row, col = to_coords
-                draw_row, draw_col = row, col
-                if self.board_flipped:
-                    draw_row, draw_col = 7 - row, 7 - col
-                    
-                x = self.board_offset_x + draw_col * SQUARE_SIZE
-                y = self.board_offset_y + draw_row * SQUARE_SIZE
-                
-                highlight = pygame.Surface((SQUARE_SIZE, SQUARE_SIZE), pygame.SRCALPHA)
-                highlight.fill(MOVE_HIGHLIGHT)
-                screen.blit(highlight, (x, y))
-        
-        # Highlight last move
-        if self.last_move:
-            from_square = self.last_move[0:2]
-            to_square = self.last_move[2:4]
-            
-            from_coords = self.notation_to_square(from_square)
-            to_coords = self.notation_to_square(to_square)
-            
-            if from_coords and to_coords:
-                for coords in [from_coords, to_coords]:
-                    row, col = coords
-                    draw_row, draw_col = row, col
-                    if self.board_flipped:
-                        draw_row, draw_col = 7 - row, 7 - col
-                        
-                    x = self.board_offset_x + draw_col * SQUARE_SIZE
-                    y = self.board_offset_y + draw_row * SQUARE_SIZE
-                    
-                    highlight = pygame.Surface((SQUARE_SIZE, SQUARE_SIZE), pygame.SRCALPHA)
-                    highlight.fill(LAST_MOVE_HIGHLIGHT)
-                    screen.blit(highlight, (x, y))
-    
-    def draw_side_panel(self):
-        """Draw the side panel with game information and controls"""
-        # Draw panel background
-        pygame.draw.rect(screen, PANEL_BG, (BOARD_SIZE + 40, 0, SCREEN_WIDTH - BOARD_SIZE - 40, SCREEN_HEIGHT))
-        
-        # Current player and status
-        player_text = f"Current Player: {current_player()}"
-        status_text = "Game Status: "
-        
-        if self.game_status == 0:
-            status_text += "Normal"
-        elif self.game_status == 1:
-            status_text += "CHECK"
-        elif self.game_status == 2:
-            status_text += "CHECKMATE"
-        elif self.game_status == 3:
-            status_text += "STALEMATE"
-            
-        player_surface = font.render(player_text, True, TEXT_COLOR)
-        status_surface = font.render(status_text, True, TEXT_COLOR)
-        
-        screen.blit(player_surface, (BOARD_SIZE + 60, 20))
-        screen.blit(status_surface, (BOARD_SIZE + 60, 40))
-        
-        # Draw buttons
-        for button in self.buttons:
-            button.draw(screen)
-        
-        # Display move history
-        history_text = large_font.render("Move History:", True, TEXT_COLOR)
-        screen.blit(history_text, (650, 300))
-        
-        if self.move_history:
-            history_y = 330
-            for i, move in enumerate(self.move_history[-10:]):  # Show last 10 moves
-                if i % 2 == 0:  # White's move
-                    move_text = f"{(i//2)+1}. {move}"
-                else:  # Black's move
-                    move_text = f"   {move}"
-                move_surface = font.render(move_text, True, TEXT_COLOR)
-                screen.blit(move_surface, (650, history_y + (i * 20)))
-        
-        # Display captured pieces
-        white_captures_text = large_font.render("White Captures:", True, TEXT_COLOR)
-        black_captures_text = large_font.render("Black Captures:", True, TEXT_COLOR)
-        
-        screen.blit(white_captures_text, (550, 500))
-        screen.blit(black_captures_text, (700, 500))
-        
-        # Display the captured pieces
-        for i, piece in enumerate(self.captured_pieces_white):
-            x = 550 + (i % 6) * 20
-            y = 530 + (i // 6) * 20
-            if piece in piece_images:
-                small_img = pygame.transform.scale(piece_images[piece], (20, 20))
-                screen.blit(small_img, (x, y))
+                    self.screen.blit(self.images[piece], rect)
+        for move in self.targets:
+            row, col = square_position(move[2:4])
+            rect = self.square_rect(row, col)
+            if self.board.data[row][col] != ' ':
+                pygame.draw.rect(self.screen, FELT, rect, 4)
             else:
-                piece_text = font.render(self.get_unicode_piece(piece), True, BLACK)
-                screen.blit(piece_text, (x, y))
-                
-        for i, piece in enumerate(self.captured_pieces_black):
-            x = 700 + (i % 6) * 20
-            y = 530 + (i // 6) * 20
-            if piece in piece_images:
-                small_img = pygame.transform.scale(piece_images[piece], (20, 20))
-                screen.blit(small_img, (x, y))
-            else:
-                piece_text = font.render(self.get_unicode_piece(piece), True, BLACK)
-                screen.blit(piece_text, (x, y))
-        
-        # Display scores
-        white_score_text = font.render(f"Score: {self.scores['White']}", True, TEXT_COLOR)
-        black_score_text = font.render(f"Score: {self.scores['Black']}", True, TEXT_COLOR)
-        
-        screen.blit(white_score_text, (550, 580))
-        screen.blit(black_score_text, (700, 580))
-        
-        # Display player timers
-        white_timer = self.format_time(self.player_timers["White"])
-        black_timer = self.format_time(self.player_timers["Black"])
-        
-        white_timer_text = font.render(f"Time: {white_timer}", True, TEXT_COLOR)
-        black_timer_text = font.render(f"Time: {black_timer}", True, TEXT_COLOR)
-        
-        screen.blit(white_timer_text, (550, 600))
-        screen.blit(black_timer_text, (700, 600))
-    
-    def format_time(self, seconds):
-        """Format seconds to MM:SS"""
-        minutes = int(seconds) // 60
-        secs = int(seconds) % 60
-        return f"{minutes:02}:{secs:02}"
-    
-    def update_timers(self, dt):
-        """Update the player timers"""
-        if not self.timer_running or self.game_over:
-            return
-            
-        current = "White" if self.game.state[0] == 'w' else "Black"
-        self.player_timers[current] -= dt
-        
-        # Check for time out
-        if self.player_timers[current] <= 0:
-            self.player_timers[current] = 0
-            self.game_over = True
-            print(f"{current} lost on time")
-    
+                pygame.draw.circle(self.screen, FELT, rect.center, 9)
+        for i in range(8):
+            rank, file = (i + 1, 7 - i) if self.flipped else (8 - i, i)
+            label = self.small.render(str(rank), True, LIGHT_SQUARE)
+            self.screen.blit(label, label.get_rect(center=(MARGIN // 2, MARGIN + i * SQUARE + SQUARE // 2)))
+            label = self.small.render(chr(97 + file), True, LIGHT_SQUARE)
+            self.screen.blit(label, label.get_rect(center=(MARGIN + i * SQUARE + SQUARE // 2, HEIGHT - MARGIN // 2)))
+
+    def headline(self):
+        side, other = ("White", "Black") if self.game.state.player == 'w' else ("Black", "White")
+        if self.timed_out:
+            return f"{other} wins on time"
+        if self.status == Game.CHECKMATE:
+            return f"Checkmate, {other} wins"
+        if self.status == Game.STALEMATE:
+            return "Draw by stalemate"
+        if self.status == Game.CHECK:
+            return f"{side} is in check"
+        return f"{side} to move"
+
+    def draw_player(self, side, y):
+        name = "White" if side == 'w' else "Computer" if not self.human_vs_human else "Black"
+        active = side == self.game.state.player and not self.game_over
+        if active:
+            pygame.draw.rect(self.screen, FELT, (CONTENT_X - 12, y + 2, 3, 20))
+        self.text(self.body, name, INK if active else INK_SECONDARY, CONTENT_X, y)
+        minutes, seconds = divmod(int(self.clocks[side]), 60)
+        self.text(self.body, f"{minutes}:{seconds:02}", INK if active else INK_SECONDARY, CONTENT_RIGHT, y, right=True)
+        for i, piece in enumerate(self.captured[side]):
+            self.screen.blit(self.small_images[piece], (CONTENT_X + i * 13 - 4, y + 24))
+        if self.scores[side]:
+            self.text(self.small, str(self.scores[side]), INK_SECONDARY, CONTENT_RIGHT, y + 26, right=True)
+
+    def draw_score_sheet(self, top, bottom):
+        self.text(self.small, "White", INK_SECONDARY, CONTENT_X + 40, top)
+        self.text(self.small, "Black", INK_SECONDARY, CONTENT_X + 148, top)
+        rows = [self.moves[i:i + 2] for i in range(0, len(self.moves), 2)]
+        visible = (bottom - top - 24) // 24
+        first = max(0, len(rows) - visible)
+        for line in range(visible):
+            y = top + 24 + line * 24
+            pygame.draw.line(self.screen, HAIRLINE, (CONTENT_X, y), (CONTENT_RIGHT, y))
+            if first + line < len(rows):
+                self.text(self.small, str(first + line + 1), INK_SECONDARY, CONTENT_X + 24, y + 3, right=True)
+                for i, move in enumerate(rows[first + line]):
+                    self.text(self.small, f"{move[:2]} {move[2:4]}{' =Q' if len(move) == 5 else ''}",
+                              INK, CONTENT_X + 40 + i * 108, y + 3)
+
     def draw(self):
-        """Draw the complete game interface"""
-        # Clear the screen
-        screen.fill(BLACK)
-        
-        # Draw the board and pieces
+        self.screen.fill(PAPER)
         self.draw_board()
-        self.draw_highlights()
-        self.draw_pieces()
-        
-        # Draw the side panel
-        self.draw_side_panel()
-        
-        # Draw game over message if applicable
-        if self.game_over:
-            overlay = pygame.Surface((BOARD_SIZE, BOARD_SIZE), pygame.SRCALPHA)
-            overlay.fill((0, 0, 0, 128))  # Semi-transparent black
-            screen.blit(overlay, (self.board_offset_x, self.board_offset_y))
-            
-            if self.game_status == 2:  # Checkmate
-                winner = "Black" if self.game.state[0] == 'w' else "White"
-                message = f"{winner} wins by checkmate!"
-            elif self.game_status == 3:  # Stalemate
-                message = "Draw by stalemate!"
-            else:  # Time out
-                current = "White" if self.game.state[0] == 'w' else "Black"
-                opponent = "Black" if current == "White" else "White"
-                if self.player_timers[current] <= 0:
-                    message = f"{opponent} wins on time!"
-                else:
-                    message = "Game over!"
-                    
-            text = large_font.render(message, True, WHITE)
-            text_rect = text.get_rect(center=(self.board_offset_x + BOARD_SIZE//2, self.board_offset_y + BOARD_SIZE//2))
-            screen.blit(text, text_rect)
-            
-            # Draw restart prompt
-            restart_text = font.render("Press 'N' to start a new game", True, WHITE)
-            restart_rect = restart_text.get_rect(center=(self.board_offset_x + BOARD_SIZE//2, self.board_offset_y + BOARD_SIZE//2 + 30))
-            screen.blit(restart_text, restart_rect)
-        
-        # Update the display
+        self.text(self.title, self.headline(), INK, CONTENT_X, 20)
+        note = self.message or ("Thinking" if self.pending else "")
+        self.text(self.small, note, INK_SECONDARY, CONTENT_X, 56)
+        sides = "wb" if self.flipped else "bw"  # same order as on the board
+        self.draw_player(sides[0], 88)
+        self.draw_player(sides[1], 148)
+        self.draw_score_sheet(212, self.buttons[0].rect.top - 16)
+        self.mode_button.text = "Two players" if self.human_vs_human else "vs computer"
+        self.difficulty_button.text = f"Level: {DIFFICULTIES[self.difficulty].lower()}"
+        for button in self.buttons:
+            button.draw(self.screen, self.body, pygame.mouse.get_pos())
         pygame.display.flip()
-    
+
     def run(self):
-        """Main game loop"""
+        keys = {pygame.K_n: self.new_game, pygame.K_f: self.flip_board,
+                pygame.K_s: self.save_game, pygame.K_l: self.load_game}
         clock = pygame.time.Clock()
         running = True
-        
         while running:
-            dt = clock.tick(60) / 1000.0  # Convert to seconds
-            self.update_timers(dt)
-            
-            mouse_pos = pygame.mouse.get_pos()
-            
-            # Check for hover states on buttons
-            for button in self.buttons:
-                button.check_hover(mouse_pos)
-            
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
-                
-                # Handle key presses
-                elif event.type == pygame.KEYDOWN:
-                    if event.key == pygame.K_n:
-                        self.new_game()
-                    elif event.key == pygame.K_f:
-                        self.flip_board()
-                    elif event.key == pygame.K_s:
-                        self.save_game()
-                    elif event.key == pygame.K_l:
-                        self.load_game()
-                        
-                # Handle mouse clicks
-                elif event.type == pygame.MOUSEBUTTONDOWN:
-                    # Check if a button was clicked
-                    button_clicked = False
-                    for button in self.buttons:
-                        if button.is_clicked(mouse_pos, event):
-                            button_clicked = True
-                            break
-                    
-                    # If no button was clicked, check board interaction
-                    if not button_clicked:
-                        self.handle_click(mouse_pos)
-                        
-            # Draw everything
+                elif event.type == pygame.KEYDOWN and event.key in keys:
+                    keys[event.key]()
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    self.click(event.pos)
+            self.update(clock.tick(60) / 1000)
             self.draw()
-            
+        self.pool.shutdown(cancel_futures=True)
         pygame.quit()
-        sys.exit()
 
-def main():
-    """Main function to start the chess GUI"""
-    # Check and create directories for assets
-    os.makedirs("sounds", exist_ok=True)
-    os.makedirs("pieces", exist_ok=True)
-    
-    print("Loading and creating chess piece images...")
-      # Create piece images with Unicode chess symbols
-    pieces = ['P', 'N', 'B', 'R', 'Q', 'K', 'p', 'n', 'b', 'r', 'q', 'k']
-    piece_symbols = {
-        'K': '♔', 'Q': '♕', 'R': '♖', 'B': '♗', 'N': '♘', 'P': '♙',
-        'k': '♚', 'q': '♛', 'r': '♜', 'b': '♝', 'n': '♞', 'p': '♟'
-    }
-    
-    for piece in pieces:
-        img_path = os.path.join("pieces", f"{piece}.png")
-        
-        # Try to load existing image first
-        if os.path.exists(img_path):
-            try:
-                img = pygame.image.load(img_path)
-                piece_images[piece] = pygame.transform.scale(img, (PIECE_SIZE, PIECE_SIZE))
-                print(f"Loaded image for {piece}")
-                continue
-            except Exception as e:
-                print(f"Error loading image for {piece}: {e}")
-        
-        # If loading fails or file doesn't exist, create a very simple image
-        print(f"Creating simple image for {piece}")
-        
-        # Create a simple colored circle with letter
-        is_white_piece = piece.isupper()
-        piece_color = BLACK if is_white_piece else WHITE
-        bg_color = WHITE if is_white_piece else BLACK
-        
-        # Create surface
-        surf = pygame.Surface((PIECE_SIZE, PIECE_SIZE), pygame.SRCALPHA)
-        surf.fill((0, 0, 0, 0))  # Transparent background
-        
-        # Draw circle
-        circle_radius = PIECE_SIZE // 2 - 2
-        pygame.draw.circle(surf, bg_color, (PIECE_SIZE // 2, PIECE_SIZE // 2), circle_radius)
-        pygame.draw.circle(surf, piece_color, (PIECE_SIZE // 2, PIECE_SIZE // 2), circle_radius, 2)
-          # Draw Unicode chess symbol
-        font_size = int(PIECE_SIZE * 0.7)
-        # Try several fonts for better Unicode symbol support
-        symbol = piece_symbols.get(piece, '?')
-        symbol_rendered = False
-        
-        for font_name in ['Arial Unicode MS', 'Segoe UI Symbol', 'DejaVu Sans', 'FreeSerif', 'Arial']:
-            try:
-                symbol_font = pygame.font.SysFont(font_name, font_size, bold=True)
-                text = symbol_font.render(symbol, True, piece_color)
-                if text.get_width() > 5:  # Check if symbol rendered properly
-                    text_rect = text.get_rect(center=(PIECE_SIZE // 2, PIECE_SIZE // 2))
-                    surf.blit(text, text_rect)
-                    symbol_rendered = True
-                    print(f"Successfully rendered {piece} with font {font_name}")
-                    break
-            except Exception as e:
-                print(f"Failed to render {piece} with font {font_name}: {e}")
-                continue
-                
-        # Fallback to letter if Unicode rendering failed
-        if not symbol_rendered:
-            print(f"Falling back to letter for {piece}")
-            font_size = int(PIECE_SIZE * 0.6)
-            letter_font = pygame.font.SysFont('Arial', font_size, bold=True)
-            text = letter_font.render(piece, True, piece_color)
-            text_rect = text.get_rect(center=(PIECE_SIZE // 2, PIECE_SIZE // 2))
-            surf.blit(text, text_rect)
-        
-        # Save the piece image
-        piece_images[piece] = surf
-        try:
-            pygame.image.save(surf, img_path)
-        except Exception as e:
-            print(f"Error saving image for {piece}: {e}")
-    
-    # Start the game
-    gui = ChessGUI()
-    gui.run()
 
 if __name__ == "__main__":
-    main()
+    ChessGUI().run()

@@ -1,4 +1,4 @@
 @echo off
-echo Starting Chess Game...
-python launch_chess.py
+cd /d "%~dp0"
+python -m pip install -r requirements.txt && python ChessGUI.py
 pause

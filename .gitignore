@@ -1,0 +1,4 @@
+__pycache__/
+.venv/
+.idea/
+saved_game.txt
